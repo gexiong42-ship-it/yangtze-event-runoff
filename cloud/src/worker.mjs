@@ -2,6 +2,8 @@ import { assembleEvent } from './event-input.mjs'
 import { prepareUnits } from './prepare.mjs'
 import { annotate } from './region-scope.mjs'
 
+const CATALOGUE_KEY = 'v2.0/catalogue.json'
+
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: {
     'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
@@ -10,7 +12,7 @@ function jsonResponse(data, status = 200) {
 }
 
 async function objectJSON(bucket, key) {
-  const object = await bucket.get(key)
+  const object = await bucket.get(key === 'catalogue.json' ? CATALOGUE_KEY : key)
   if (!object) throw new Error('云端资料尚未就绪 ' + key)
   const data = await object.json()
   return key === 'catalogue.json' ? annotate(data) : data
@@ -125,7 +127,7 @@ async function saveCloudParameters(bucket, rows) {
     seen.add(key)
   }
   for (let attempt = 0; attempt < 4; attempt++) {
-    const snapshot = await bucket.get('catalogue.json')
+    const snapshot = await bucket.get(CATALOGUE_KEY)
     if (!snapshot) throw new Error('云端参数库尚未就绪。')
     const catalogue = await snapshot.json()
     const parameters = new Map(catalogue.cnParameters.map(row => [row.land_code + '/' + row.soil, row]))
@@ -134,7 +136,7 @@ async function saveCloudParameters(bucket, rows) {
     })
     catalogue.cnParameters = [...parameters.values()].sort((a, b) => a.land_code - b.land_code || a.soil.localeCompare(b.soil))
     catalogue.cnParameterCount = catalogue.cnParameters.length
-    const saved = await bucket.put('catalogue.json', JSON.stringify(catalogue), { onlyIf: { etagMatches: snapshot.etag } })
+    const saved = await bucket.put(CATALOGUE_KEY, JSON.stringify(catalogue), { onlyIf: { etagMatches: snapshot.etag } })
     if (saved) return { saved: rows.length }
   }
   throw new Error('参数正在被其他会话更新，请重试。')
@@ -167,9 +169,10 @@ export default {
         const kind = url.searchParams.get('kind')
         const land = catalogue.layers.find(row => row.basin === basin && row.year === year)
         const soil = catalogue.soilLayers.find(row => row.basin === basin)
-        if (!land || !soil || !['land', 'soil'].includes(kind)) return jsonResponse({ error: '所选区域、年份或图层无效。' }, 400)
+        if (!land || !soil || !['land', 'soil', 'zone'].includes(kind)) return jsonResponse({ error: '所选区域、年份或图层无效。' }, 400)
         const layer = kind === 'land' ? land : soil
-        const key = catalogue.rasterKeys?.[layer.path]
+        const preview = kind === 'land' && url.searchParams.get('preview') === '1'
+        const key = kind === 'zone' ? land.zoneMaskKey : (preview && layer.previewKey) || catalogue.rasterKeys?.[layer.path]
         if (!key) return jsonResponse({ error: '栅格索引缺失。' }, 404)
         const object = await env.BUCKET.get(key)
         if (!object) return jsonResponse({ error: '云端栅格缺失。' }, 404)

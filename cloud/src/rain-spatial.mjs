@@ -2,9 +2,10 @@ import { fromArrayBuffer } from 'geotiff'
 import proj4 from 'proj4'
 import { cellIndex } from './rain-common.mjs'
 
-export async function nativeWeights({ landBytes, soilBytes, metadata, lat, lon, basin, year, progress = () => {} }) {
+export async function nativeWeights({ landBytes, soilBytes, zoneBytes, metadata, lat, lon, basin, year, progress = () => {} }) {
   const land = await (await fromArrayBuffer(landBytes)).getImage()
   const soil = await (await fromArrayBuffer(soilBytes)).getImage()
+  const zoneImage = zoneBytes ? await (await fromArrayBuffer(zoneBytes)).getImage() : null
   const soilValues = await soil.readRasters({ samples: [0], interleave: true })
   const origin = land.getOrigin(), res = land.getResolution(), soilOrigin = soil.getOrigin(), soilRes = soil.getResolution()
   const width = land.getWidth(), height = land.getHeight(), soilWidth = soil.getWidth(), soilHeight = soil.getHeight()
@@ -13,17 +14,30 @@ export async function nativeWeights({ landBytes, soilBytes, metadata, lat, lon, 
   const toSoil = metadata.soil.crs === 'EPSG:4326' ? null : proj4('EPSG:4326', metadata.soil.crs)
   const pixelArea = Math.abs(res[0] * res[1]) / 1e6
   const counts = new Map(), soilCodes = new Set([1, 2, 3, 4, 11, 12, 13, 14])
-  const tile = 256, total = Math.ceil(width / tile) * Math.ceil(height / tile)
+  const tileWidth = land.isTiled ? land.getTileWidth() : 256
+  const tileHeight = land.isTiled ? land.getTileHeight() : 256
+  const tilesAcross = Math.ceil(width / tileWidth)
+  const total = tilesAcross * Math.ceil(height / tileHeight)
   let completed = 0, validPixels = 0
-  for (let row = 0; row < height; row += tile) {
-    for (let col = 0; col < width; col += tile) {
-      const right = Math.min(col + tile, width), bottom = Math.min(row + tile, height)
-      const classes = await land.readRasters({ window: [col, row, right, bottom], samples: [0], interleave: true })
-      const tileWidth = right - col
+  for (let row = 0; row < height; row += tileHeight) {
+    for (let col = 0; col < width; col += tileWidth) {
+      completed++
+      if (completed % 16 === 0 || completed === total) progress({ completed, total, basin })
+      const index = (row / tileHeight) * tilesAcross + col / tileWidth
+      // GDAL sparse GeoTIFFs omit all-NoData tiles entirely.
+      if (land.isTiled && land.fileDirectory.TileByteCounts[index] === 0) continue
+      const right = Math.min(col + tileWidth, width), bottom = Math.min(row + tileHeight, height)
+      const window = [col, row, right, bottom]
+      const zones = zoneImage ? await zoneImage.readRasters({ window, samples: [0], interleave: true }) : null
+      if (zones && !zones.includes(metadata.land.zone)) continue
+      const classes = await land.readRasters({ window, samples: [0], interleave: true })
+      const windowWidth = right - col
       for (let r = row; r < bottom; r++) {
         const y = origin[1] + (r + .5) * res[1]
         for (let c = col; c < right; c++) {
-          const code = Number(classes[(r - row) * tileWidth + c - col])
+          const pixel = (r - row) * windowWidth + c - col
+          if (zones && zones[pixel] !== metadata.land.zone) continue
+          const code = Number(classes[pixel])
           if (!(code >= 1 && code <= 9)) continue
           const x = origin[0] + (c + .5) * res[0]
           const [longitude, latitude] = toWgs.forward([x, y])
@@ -39,8 +53,6 @@ export async function nativeWeights({ landBytes, soilBytes, metadata, lat, lon, 
         }
       }
       if (counts.size > 500000) throw new Error('空间相交组合超过 50 万，请先降低分辨率或缩小区域。')
-      completed++
-      if (completed % 16 === 0 || completed === total) progress({ completed, total, basin })
     }
   }
   const groups = [...counts].sort((a, b) => a[0] - b[0]).map(([key, pixels]) => {
